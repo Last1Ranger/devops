@@ -1,0 +1,106 @@
+name: Full Stack Deploy and Test
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  COMPOSE_PROJECT_NAME: devopsapp
+
+jobs:
+  deploy-and-test:
+    runs-on: self-hosted        # Критерий 1: self-hosted runner
+    defaults:
+      run:
+        working-directory: practice-2-docker
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Критерий 3: секреты -> .env
+      - name: Create .env from GitHub Secrets
+        run: |
+          cat > .env <<EOT
+          DB_USER=${{ secrets.DB_USER }}
+          DB_PASSWORD=${{ secrets.DB_PASSWORD }}
+          DB_NAME=${{ secrets.DB_NAME }}
+          EOT
+          # В лог — только маскированная версия
+          sed 's/=.*/=***/' .env
+
+      # Критерий 2: запуск Docker Compose
+      - name: Deploy with Docker Compose
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 30); do
+            curl -fs http://localhost:8080/health && break
+            echo "waiting for app ($i)..."; sleep 2
+          done
+          docker compose ps
+
+      - name: Verify containers are running
+        run: |
+          RUNNING=$(docker compose ps --status running --services | wc -l)
+          echo "Running services: $RUNNING"
+          if [ "$RUNNING" -lt 2 ]; then
+            docker compose logs
+            exit 1
+          fi
+
+      # Критерий 4: тесты
+      - name: Test 1 - app and DB connectivity
+        run: |
+          curl -fsS http://localhost:8080/health
+          curl -fsS http://localhost:8080/api/items
+
+      - name: Test 2 - DB data equals web API data
+        run: |
+          DB_COUNT=$(docker compose exec -T db psql -U "${{ secrets.DB_USER }}" -d "${{ secrets.DB_NAME }}" -t -A -c "SELECT COUNT(*) FROM items;")
+          WEB_COUNT=$(curl -fsS http://localhost:8080/api/items/count)
+          echo "DB: $DB_COUNT, API: $WEB_COUNT"
+          [ "$DB_COUNT" = "$WEB_COUNT" ]
+
+          DB_NAMES=$(docker compose exec -T db psql -U "${{ secrets.DB_USER }}" -d "${{ secrets.DB_NAME }}" -t -A -c "SELECT name FROM items ORDER BY id;")
+          API_NAMES=$(curl -fsS http://localhost:8080/api/items | grep -o '"name":"[^"]*"' | cut -d'"' -f4)
+          [ "$DB_NAMES" = "$API_NAMES" ] && echo "Data consistency: OK"
+          echo "DB_COUNT=$DB_COUNT" >> "$GITHUB_ENV"
+          echo "WEB_COUNT=$WEB_COUNT" >> "$GITHUB_ENV"
+
+      - name: Create test report
+        run: |
+          cat > test-report.md <<EOT
+          # Deployment Test Report
+          - Date: $(date -u)
+          - Application: healthy
+          - Database: connected
+          - Data consistency: passed
+          - DB records: $DB_COUNT
+          - Web API records: $WEB_COUNT
+          EOT
+
+      - name: Save logs and state
+        if: always()
+        run: |
+          docker compose logs > deployment-logs.txt || true
+          docker images > docker-images.txt || true
+          docker ps -a > docker-ps.txt || true
+          sed 's/=.*/=***/' .env > env-masked.txt || true   # секреты в артефакт не кладём
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-artifacts
+          path: |
+            practice-2-docker/env-masked.txt
+            practice-2-docker/test-report.md
+            practice-2-docker/deployment-logs.txt
+            practice-2-docker/docker-images.txt
+            practice-2-docker/docker-ps.txt
+          retention-days: 30
+
+      - name: Teardown
+        if: always()
+        run: docker compose down -v

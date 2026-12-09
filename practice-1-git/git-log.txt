@@ -1,0 +1,7 @@
+*   ff2a8bb Merge branch 'test' and resolve the plot conflict
+|\  
+| * 9feadce Make the story have a happy start
+* | dd3d7e5 Make the story more dramatic
+|/  
+* d23b131 Add a classic opening line
+* 1966778 Add first line to the story
